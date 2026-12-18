@@ -47,11 +47,11 @@ IMAGES_BASE_DIR = next((p for p in _IMAGE_ROOT_CANDIDATES if os.path.isdir(p)), 
 DEFAULT_ASSEMBLY_LABEL = "【預設 / 單一規格】"
 ASSEMBLY_DISPLAY_ORDER = ["轉部組合", "定部組合", "馬達組合"]
 
-# 產線與機種對照表（磁碟有資料夾時優先採用，並補齊 Halla 的 BLM445 / BLM446 與預設備援）
+# 產線與機種對照表（磁碟有資料夾時優先採用，並以這裡的對照補齊預設機種）
 DEFAULT_LINE_MODELS: dict[str, list[str]] = {
-    "Halla": ["BLM445 BLM446"],
-    "ERC": ["BLM223"],
+    "Halla": ["BLM445 446"],
     "AKC": ["BLM243"],
+    "ERC": ["BLM223"],
 }
 
 
@@ -70,7 +70,7 @@ def get_available_lines() -> list[str]:
 
 
 def get_available_models(line: str) -> list[str]:
-    """依選定產線回傳對應機種清單（優先讀取該產線子資料夾，若無則套用預設對照）"""
+    """依選定產線回傳對應機種清單（合併預設對照與該產線磁碟子資料夾）"""
     line_clean = str(line).strip()
     line_path = os.path.join(DESKTOP_BASE_DIR, line_clean)
     disk_models = []
@@ -83,11 +83,9 @@ def get_available_models(line: str) -> list[str]:
         ])
 
     preset_models = DEFAULT_LINE_MODELS.get(line_clean, [])
-    if line_clean == "Halla":
+    if preset_models:
         return list(dict.fromkeys(preset_models + disk_models))
-    if disk_models:
-        return list(dict.fromkeys(disk_models + preset_models)) if preset_models else disk_models
-    return preset_models if preset_models else ["BLM223"]
+    return disk_models if disk_models else ["BLM223"]
 
 
 def get_model_assemblies(line: str, model: str) -> list[str]:
@@ -453,10 +451,7 @@ def collect_ng_and_changes_by_date_range(start_dt: datetime.date, end_dt: dateti
         line_path = os.path.join(DESKTOP_BASE_DIR, line)
         if not os.path.isdir(line_path):
             continue
-        models = sorted([
-            d for d in os.listdir(line_path)
-            if os.path.isdir(os.path.join(line_path, d)) and not d.startswith(".")
-        ])
+        models = get_available_models(line)
         for model in models:
             assemblies = get_model_assemblies(line, model)
             for asm in assemblies:
@@ -818,6 +813,16 @@ def load_items_definition(line, model, assembly=""):
             if cand in sheet_map:
                 matched_sheet = sheet_map[cand]
                 break
+
+        # 容錯比對：例如選單是 BLM445 或 BLM446，但工作表寫成 BLM445 446
+        if matched_sheet is None:
+            norm_model = re.sub(r"\s+", "", model_clean).lower()
+            for s_name in sheet_names:
+                s_clean = str(s_name).strip()
+                s_norm = re.sub(r"\s+", "", s_clean).lower()
+                if s_norm == norm_model or (norm_model and norm_model in s_norm):
+                    matched_sheet = s_name
+                    break
 
         if matched_sheet is None:
             expected_name = f"{model_clean}_{asm_clean}" if (asm_clean and asm_clean != DEFAULT_ASSEMBLY_LABEL) else model_clean
