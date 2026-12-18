@@ -47,6 +47,48 @@ IMAGES_BASE_DIR = next((p for p in _IMAGE_ROOT_CANDIDATES if os.path.isdir(p)), 
 DEFAULT_ASSEMBLY_LABEL = "【預設 / 單一規格】"
 ASSEMBLY_DISPLAY_ORDER = ["轉部組合", "定部組合", "馬達組合"]
 
+# 產線與機種對照表（磁碟有資料夾時優先採用，並補齊 Halla 的 BLM445 / BLM446 與預設備援）
+DEFAULT_LINE_MODELS: dict[str, list[str]] = {
+    "Halla": ["BLM445", "BLM446"],
+    "ERC": ["BLM223", "BLM243"],
+    "AKC": ["BLM389", "BLM468", "BLM484"],
+}
+
+
+def get_available_lines() -> list[str]:
+    """取得可用產線清單（合併磁碟資料夾與預設對照表）"""
+    disk_lines = []
+    if os.path.isdir(DESKTOP_BASE_DIR):
+        disk_lines = [
+            d for d in os.listdir(DESKTOP_BASE_DIR)
+            if os.path.isdir(os.path.join(DESKTOP_BASE_DIR, d))
+            and d != "快取檔"
+            and not d.startswith(".")
+        ]
+    merged = list(dict.fromkeys(list(DEFAULT_LINE_MODELS.keys()) + sorted(disk_lines)))
+    return merged
+
+
+def get_available_models(line: str) -> list[str]:
+    """依選定產線回傳對應機種清單（優先讀取該產線子資料夾，若無則套用預設對照）"""
+    line_clean = str(line).strip()
+    line_path = os.path.join(DESKTOP_BASE_DIR, line_clean)
+    disk_models = []
+    if os.path.isdir(line_path):
+        disk_models = sorted([
+            d for d in os.listdir(line_path)
+            if os.path.isdir(os.path.join(line_path, d))
+            and not d.startswith(".")
+            and not re.fullmatch(r"\d{4}-\d{2}", d)
+        ])
+
+    preset_models = DEFAULT_LINE_MODELS.get(line_clean, [])
+    if line_clean == "Halla":
+        return list(dict.fromkeys(preset_models + disk_models))
+    if disk_models:
+        return list(dict.fromkeys(disk_models + preset_models)) if preset_models else disk_models
+    return preset_models if preset_models else ["BLM223", "BLM243"]
+
 
 def get_model_assemblies(line: str, model: str) -> list[str]:
     """列出機種資料夾下的組合子資料夾（排除 YYYY-MM 月份資料夾，依轉部組合、定部組合、馬達組合優先排序）；若無子資料夾則回傳預設單一規格"""
@@ -405,13 +447,12 @@ def collect_ng_and_changes_by_date_range(start_dt: datetime.date, end_dt: dateti
         except Exception:
             return False
 
-    lines = sorted([
-        d for d in os.listdir(DESKTOP_BASE_DIR)
-        if os.path.isdir(os.path.join(DESKTOP_BASE_DIR, d)) and d != "快取檔" and not d.startswith(".")
-    ])
+    lines = get_available_lines()
 
     for line in lines:
         line_path = os.path.join(DESKTOP_BASE_DIR, line)
+        if not os.path.isdir(line_path):
+            continue
         models = sorted([
             d for d in os.listdir(line_path)
             if os.path.isdir(os.path.join(line_path, d)) and not d.startswith(".")
@@ -861,7 +902,7 @@ def load_inspection_data_for_session(target_date_str, session_time, line, model,
             d_str, s_time, item_no = cache_key
             if d_str == target_date_str and s_time == session_time:
                 data[item_no] = cached_data
-            
+
     if data:
         return data
 
@@ -879,19 +920,19 @@ def load_inspection_data_for_session(target_date_str, session_time, line, model,
             if ino not in item_records:
                 item_records[ino] = []
             item_records[ino].append(r)
-            
+
     for ino, recs in item_records.items():
         recs_sorted = sorted(recs, key=lambda x: x["量測點序"])
         vals = [str(r["實測值/結果"]) for r in recs_sorted]
         statuses = [r["判定結果"] for r in recs_sorted]
         remarks = [r.get("異常備註", "") for r in recs_sorted if r.get("異常備註", "")]
         change_rm = recs_sorted[0].get("變化點備註", "") if recs_sorted else ""
-        
+
         overall_status = "NG" if "NG" in statuses else "OK"
         total_pts = item_pts_dict.get(ino, len(vals))
         if len(vals) < total_pts:
             overall_status = "未填完"
-            
+
         data[ino] = {
             "status": overall_status,
             "values": vals,
@@ -899,7 +940,7 @@ def load_inspection_data_for_session(target_date_str, session_time, line, model,
             "change_remark": change_rm,
             "filled_time": recs_sorted[0].get("檢驗時間", "")
         }
-        
+
     return data
 
 
@@ -955,31 +996,19 @@ if st.session_state.page == "login":
     st.title("🏭 IPQC 行動巡檢系統")
     st.markdown("### 請設定本次巡檢基本資訊與時段")
 
-    desktop_base = DESKTOP_BASE_DIR
-    if os.path.exists(desktop_base):
-        existing_lines = sorted([
-            d for d in os.listdir(desktop_base)
-            if os.path.isdir(os.path.join(desktop_base, d)) and d != "快取檔" and not d.startswith(".")
-        ])
+    existing_lines = get_available_lines()
+    prev_line = st.session_state.meta.get("line", "")
+    line_default_idx = existing_lines.index(prev_line) if prev_line in existing_lines else 0
+    selected_line = st.selectbox("產線", existing_lines, index=line_default_idx, key="login_line_select")
+
+    existing_models = get_available_models(selected_line)
+    prev_model = st.session_state.meta.get("model", "")
+    if st.session_state.get("last_login_line") != selected_line:
+        model_default_idx = 0
+        st.session_state["last_login_line"] = selected_line
     else:
-        existing_lines = []
-    if not existing_lines:
-        existing_lines = ["ERC", "AKC"]
-        
-    selected_line = st.selectbox("產線", existing_lines, key="login_line_select")
-    
-    line_path = os.path.join(desktop_base, selected_line)
-    if os.path.exists(line_path):
-        existing_models = sorted([
-            d for d in os.listdir(line_path)
-            if os.path.isdir(os.path.join(line_path, d)) and not d.startswith(".")
-        ])
-    else:
-        existing_models = []
-    if not existing_models:
-        existing_models = ["BLM223", "BLM243"]
-        
-    selected_model = st.selectbox("機種", existing_models, key="login_model_select")
+        model_default_idx = existing_models.index(prev_model) if prev_model in existing_models else 0
+    selected_model = st.selectbox("機種", existing_models, index=model_default_idx, key="login_model_select")
 
     available_assemblies = get_model_assemblies(selected_line, selected_model)
     prev_asm = st.session_state.meta.get("assembly", "")
@@ -990,7 +1019,7 @@ if st.session_state.page == "login":
         inspector = st.text_input("檢驗人員", value=st.session_state.meta.get("inspector", ""))
         shift = st.selectbox("班別", ["早班", "中班", "夜班"], index=["早班", "中班", "夜班"].index(st.session_state.meta.get("shift", "早班")) if st.session_state.meta.get("shift") in ["早班", "中班", "夜班"] else 0)
         session_time = st.selectbox("巡檢時段", ["上午", "下午"], index=["上午", "下午"].index(st.session_state.meta.get("session_time", "上午")) if st.session_state.meta.get("session_time") in ["上午", "下午"] else 0)
-        
+
         target_date = st.date_input("檢驗日期", value=datetime.date.today())
 
         submitted = st.form_submit_button("🚀 進入巡檢主選單")
@@ -1040,7 +1069,7 @@ elif st.session_state.page == "dashboard":
     asm_display = meta.get("assembly", DEFAULT_ASSEMBLY_LABEL)
     if "items_def" not in meta or not meta["items_def"]:
         meta["items_def"] = load_items_definition(meta["line"], meta["model"], asm_display)
-        
+
     items_def = meta["items_def"]
     items_dict = {str(item[0]).strip(): item for item in items_def}
 
@@ -1217,7 +1246,7 @@ elif st.session_state.page == "dashboard":
         now_dt = datetime.datetime.now(tw_timezone)
         submission_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         submission_time_only = now_dt.strftime("%H:%M:%S")
-        
+
         target_date_str = str(meta["inspection_date"])
         weekday_str = get_weekday_str(target_date_str)
         month_str = get_month_str(target_date_str)
@@ -1248,7 +1277,7 @@ elif st.session_state.page == "dashboard":
                     if v_clean == "":
                         continue
                     record_key = (target_date_str, current_session_time, current_assembly, item_no, idx)
-                    
+
                     is_point_ng = False
                     if item_def and item_def[4] == "numeric":
                         fv = _safe_float(v_clean)
@@ -1259,7 +1288,7 @@ elif st.session_state.page == "dashboard":
                                 is_point_ng = True
                     elif v_clean == "NG":
                         is_point_ng = True
-                    
+
                     point_status = "NG" if is_point_ng else "OK"
                     point_remark = _clean_text(data.get("remark", "")) if is_point_ng else ""
                     point_label_str = get_point_label(item_no, idx, total_pts=item_pts, sample_count=item_samples, point_mode=item_mode)
@@ -1395,33 +1424,33 @@ elif st.session_state.page == "dashboard":
                     item_def_info = items_dict.get(str(item_no).strip())
                     if not combined_xlsx_df.empty and item_def_info and item_def_info[4] == "numeric":
                         ws_chart = wb.create_sheet(title="推移圖")
-                        
+
                         available_points = combined_xlsx_df["量測點序"].unique().tolist()
                         sorted_points = sort_point_labels(available_points)
 
                         chart_dict = {}
                         x_labels = []
-                        
+
                         for label in sorted_points:
                             sub_df = combined_xlsx_df[combined_xlsx_df["量測點序"] == label]
                             chart_dict[label] = sub_df["實測值/結果"].tolist()
-                            
+
                         for _, r in combined_xlsx_df[combined_xlsx_df["量測點序"] == sorted_points[0]].iterrows():
                             dt_str = str(r['指定檢驗日期']).split()[0]
                             sess_str = str(r.get('時段', ''))
                             suffix = "(上)" if "上午" in sess_str else "(下)"
                             x_labels.append(f"{dt_str}{suffix}")
-                            
+
                         chart_dict["X_Labels"] = x_labels
-                        
+
                         max_len_data = max([len(v) for v in chart_dict.values()]) if chart_dict else 0
                         for k in chart_dict.keys():
                             while len(chart_dict[k]) < max_len_data:
                                 chart_dict[k].append(None)
-                                
+
                         min_spec = item_def_info[6]
                         max_spec = item_def_info[7]
-                        
+
                         extra_cols = []
                         if max_spec is not None and max_spec < 999.0:
                             extra_cols.append("規格上限(USL)")
@@ -1447,7 +1476,7 @@ elif st.session_state.page == "dashboard":
                             c_x = ws_chart.cell(row=row_num, column=1, value=chart_dict["X_Labels"][r_idx])
                             c_x.border = thin_border
                             c_x.alignment = Alignment(vertical="center", horizontal="center")
-                            
+
                             for c_idx, label in enumerate(sorted_points):
                                 col_pos = 1 + 1 + c_idx
                                 val_raw = chart_dict[label][r_idx]
@@ -1495,12 +1524,12 @@ elif st.session_state.page == "dashboard":
                             total_series_cols = len(sorted_points) + len(extra_cols)
                             data_ref = Reference(ws_chart, min_col=2, min_row=1, max_col=1 + total_series_cols, max_row=1 + max_len_data)
                             cats_ref = Reference(ws_chart, min_col=1, min_row=2, max_row=1 + max_len_data)
-                            
+
                             chart.add_data(data_ref, titles_from_data=True)
                             chart.set_categories(cats_ref)
-                            
+
                             distinct_data_colors = get_distinct_point_colors(len(sorted_points))
-                            
+
                             for i, s in enumerate(chart.series):
                                 s.smooth = False
                                 if i < len(sorted_points):
@@ -1511,7 +1540,7 @@ elif st.session_state.page == "dashboard":
                                     s.graphicalProperties.line.solidFill = "FF0000"
                                     s.graphicalProperties.line.width = 20000
                                     s.graphicalProperties.line.dashStyle = "dash"
-                            
+
                             ws_chart.add_chart(chart, f"{openpyxl.utils.get_column_letter(total_series_cols + 3)}2")
 
                     wb.save(file_path_xlsx)
@@ -1627,14 +1656,14 @@ elif st.session_state.page == "detail":
                             sample_count=cur.get("sample_count", 1),
                             point_mode=cur.get("point_mode", "編號")
                         )
-                        
+
                         cache_key = f"input_val_{asm_str}_{cur['no']}_{p}"
                         if cache_key not in st.session_state:
                             d_val_raw = saved["values"][p] if ("values" in saved and p < len(saved["values"])) else ""
                             st.session_state[cache_key] = str(d_val_raw) if d_val_raw != "" else ""
 
                         v_input = st.text_input(point_display_label, key=cache_key)
-                        
+
                         cleaned_v = v_input.strip()
                         if cleaned_v != "":
                             entered_vals.append(cleaned_v)
@@ -1667,11 +1696,11 @@ elif st.session_state.page == "detail":
         if cache_key not in st.session_state:
             d_val = str(saved["values"][0]) if saved["values"] else ""
             st.session_state[cache_key] = d_val
-            
+
         v = st.text_input("輸入檢查結果或代碼", key=cache_key)
         entered_vals.append(v.strip())
         if v.strip() != "": filled_count += 1
-    
+
     else:
         cache_key = f"input_sb_{asm_str}_{cur['no']}"
         if cache_key not in st.session_state:
@@ -1730,7 +1759,7 @@ elif st.session_state.page == "detail":
         }
         st.session_state.inspection_data[cur["no"]] = item_data
         st.session_state.session_cache[(line_str, model_str, str(meta["inspection_date"]), meta["session_time"], (asm_str or DEFAULT_ASSEMBLY_LABEL, cur["no"]))] = item_data
-        
+
         save_disk_cache(model_str)
 
         st.session_state.last_edited_item = cur["no"]
@@ -1782,18 +1811,14 @@ elif st.session_state.page == "export":
 # ==========================================
 elif st.session_state.page == "query_history":
     st.title("📈 歷史數據與區間趨勢查詢")
-    desktop_base = DESKTOP_BASE_DIR
-    lines = sorted([
-        d for d in os.listdir(desktop_base)
-        if os.path.isdir(os.path.join(desktop_base, d)) and d != "快取檔" and not d.startswith(".")
-    ]) if os.path.exists(desktop_base) else []
-    
+    lines = get_available_lines()
+
     if not lines:
         st.warning("⚠️ 目前尚無任何產線資料夾。")
         if st.button("↩️ 返回登入頁面"): st.session_state.page = "login"; st.rerun()
     else:
         q_line = st.selectbox("選擇產線", lines, key="q_line")
-        models = sorted([d for d in os.listdir(os.path.join(desktop_base, q_line)) if os.path.isdir(os.path.join(desktop_base, q_line, d))])
+        models = get_available_models(q_line)
         if models:
             q_model = st.selectbox("選擇機種", models, key="q_model")
             q_assemblies = get_model_assemblies(q_line, q_model)
@@ -1871,11 +1896,11 @@ elif st.session_state.page == "query_history":
                     sort_cols = [c for c in ["指定檢驗日期", "時段", "檢驗時間"] if c in df_history.columns]
                     if sort_cols:
                         df_history = df_history.sort_values(by=sort_cols, ascending=True).reset_index(drop=True)
-                
+
                 if not df_history.empty and "指定檢驗日期" in df_history.columns:
                     min_d = pd.to_datetime(df_history["指定檢驗日期"].min()).date()
                     max_d = pd.to_datetime(df_history["指定檢驗日期"].max()).date()
-                    
+
                     col_d1, col_d2 = st.columns(2)
                     start_date = col_d1.date_input("起始日期", value=min_d)
                     end_date = col_d2.date_input("結束日期", value=max_d)
@@ -1890,7 +1915,7 @@ elif st.session_state.page == "query_history":
 
                     df_history["dt_parsed"] = pd.to_datetime(df_history["指定檢驗日期"]).dt.date
                     filtered_df = df_history[(df_history["dt_parsed"] >= start_date) & (df_history["dt_parsed"] <= end_date)]
-                    
+
                     if selected_points:
                         filtered_df = filtered_df[filtered_df["量測點序"].isin(selected_points)]
 
@@ -1900,7 +1925,7 @@ elif st.session_state.page == "query_history":
                         chart_data = filtered_df[["指定檢驗日期", "時段", "檢驗時間", "量測點序", "實測值/結果"]].copy()
                         chart_data["實測值/結果"] = pd.to_numeric(chart_data["實測值/結果"], errors="coerce")
                         chart_data["時間序"] = chart_data["指定檢驗日期"].astype(str) + " " + chart_data["時段"].apply(lambda x: "(上)" if "上午" in str(x) else "(下)")
-                        
+
                         lookup_no = target_item_no
                         if "項次編號" in filtered_df.columns and not filtered_df["項次編號"].dropna().empty:
                             first_no = str(filtered_df["項次編號"].dropna().iloc[0]).strip()
@@ -1917,15 +1942,15 @@ elif st.session_state.page == "query_history":
                                 st.markdown(
                                     """
                                     #### 1. 短期製程能力（Cp / Cpk）
-                                    評估**單次巡檢子組內部**的短期穩定度（依「指定檢驗日期 + 時段 + 班別」分為一組），分母使用組內標準差 $\sigma_{\text{within}}$：
-                                    * **情況 A｜每次巡檢有 $\ge 2$ 筆數值（多點位或抽多顆全選時）：** 子組合併標準差除以 $c_4$。
+                                    評估**單次巡檢子組內部**的短期穩定度（依「指定檢驗日期 + 時段 + 班別」分為一組），分母使用組內標準差 $\\sigma_{\\text{within}}$：
+                                    * **情況 A｜每次巡檢有 $\\ge 2$ 筆數值（多點位或抽多顆全選時）：** 子組合併標準差除以 $c_4$。
                                     * **情況 B｜每次巡檢僅有 $1$ 筆數值：** 相鄰子組移動全距平均除以 $d_2 = 1.128$。
                                     * **計算公式：**
-                                      $$\text{Cp} = \frac{\text{USL} - \text{LSL}}{6\sigma_{\text{within}}},\quad \text{Cpk} = \min\left(\frac{\text{USL} - \mu}{3\sigma_{\text{within}}},\; \frac{\mu - \text{LSL}}{3\sigma_{\text{within}}}\right)$$
+                                      $$\\text{Cp} = \\frac{\\text{USL} - \\text{LSL}}{6\\sigma_{\\text{within}}},\\quad \\text{Cpk} = \\min\\left(\\frac{\\text{USL} - \\mu}{3\\sigma_{\\text{within}}},\\; \\frac{\\mu - \\text{LSL}}{3\\sigma_{\\text{within}}}\\right)$$
 
                                     #### 2. 長期製程績效（Pp / Ppk）
-                                    分母使用全部有效數值的整體樣本標準差 $s_{\text{overall}}$（分母 $n - 1$）：
-                                    $$\text{Pp} = \frac{\text{USL} - \text{LSL}}{6s_{\text{overall}}},\quad \text{Ppk} = \min\left(\frac{\text{USL} - \mu}{3s_{\text{overall}}},\; \frac{\mu - \text{LSL}}{3s_{\text{overall}}}\right)$$
+                                    分母使用全部有效數值的整體樣本標準差 $s_{\\text{overall}}$（分母 $n - 1$）：
+                                    $$\\text{Pp} = \\frac{\\text{USL} - \\text{LSL}}{6s_{\\text{overall}}},\\quad \\text{Ppk} = \\min\\left(\\frac{\\text{USL} - \\mu}{3s_{\\text{overall}}},\\; \\frac{\\mu - \\text{LSL}}{3s_{\\text{overall}}}\\right)$$
                                     """
                                 )
 
@@ -1947,11 +1972,11 @@ elif st.session_state.page == "query_history":
 
                         if cap_res["note"]:
                             st.caption(f"ℹ️ {cap_res['note']}（項次編號：`{lookup_no or '無'}`）")
-                        
+
                         st.markdown("#### 📊 製程實測值與規格上下限趨勢圖")
 
                         show_history_labels = st.checkbox("在歷史趨勢圖上顯示數值標籤", value=False, key="show_history_labels_cb")
-                        
+
                         has_usl = usl is not None and not math.isnan(usl) and usl < 999.0
                         has_lsl = lsl is not None and not math.isnan(lsl) and lsl != 999.0
 
@@ -1966,7 +1991,7 @@ elif st.session_state.page == "query_history":
                         st.markdown(spec_info_html, unsafe_allow_html=True)
 
                         melted_df = chart_data.dropna(subset=["實測值/結果"]).copy()
-                        
+
                         if not melted_df.empty:
                             extended_categories = melted_df["時間序"].unique().tolist()
                             active_points = sort_point_labels(
@@ -1974,7 +1999,7 @@ elif st.session_state.page == "query_history":
                             )
                             point_hex_colors = [f"#{c}" for c in get_distinct_point_colors(len(active_points))]
                             y_scale = alt.Scale(zero=False)
-                            
+
                             base_chart = alt.Chart(melted_df).encode(
                                 x=alt.X('時間序:N', title='檢驗時間序', sort=extended_categories),
                                 y=alt.Y('實測值/結果:Q', title='實測數值', scale=y_scale),
@@ -1984,10 +2009,10 @@ elif st.session_state.page == "query_history":
                                     scale=alt.Scale(domain=active_points, range=point_hex_colors)
                                 )
                             )
-                            
+
                             lines = base_chart.mark_line(point=True)
                             chart_layers = [lines]
-                            
+
                             if show_history_labels:
                                 text_labels = base_chart.mark_text(
                                     align='left',
@@ -2018,7 +2043,7 @@ elif st.session_state.page == "query_history":
                                     text='limit_label:N'
                                 )
                                 chart_layers.extend([usl_line, usl_text])
-                                
+
                             if has_lsl:
                                 lsl_df = pd.DataFrame({
                                     '時間序': extended_categories,
@@ -2039,14 +2064,14 @@ elif st.session_state.page == "query_history":
                                     text='limit_label:N'
                                 )
                                 chart_layers.extend([lsl_line, lsl_text])
-                                
+
                             dynamic_width = max(650, len(extended_categories) * 55)
-                            
+
                             final_chart = alt.layer(*chart_layers).properties(
                                 width=dynamic_width,
                                 height=400
                             ).interactive()
-                            
+
                             st.altair_chart(final_chart, use_container_width=True)
 
         st.markdown("---")
