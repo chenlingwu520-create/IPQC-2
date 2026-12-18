@@ -49,7 +49,7 @@ ASSEMBLY_DISPLAY_ORDER = ["轉部組合", "定部組合", "馬達組合"]
 
 # 產線與機種對照表（磁碟有資料夾時優先採用，並補齊 Halla 的 BLM445 / BLM446 與預設備援）
 DEFAULT_LINE_MODELS: dict[str, list[str]] = {
-    "Halla": ["BLM445", "BLM446"],
+    "Halla": ["BLM445 BLM446"],
     "ERC": ["BLM223"],
     "AKC": ["BLM243"],
 }
