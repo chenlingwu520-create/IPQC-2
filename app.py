@@ -50,8 +50,8 @@ ASSEMBLY_DISPLAY_ORDER = ["轉部組合", "定部組合", "馬達組合"]
 # 產線與機種對照表（磁碟有資料夾時優先採用，並補齊 Halla 的 BLM445 / BLM446 與預設備援）
 DEFAULT_LINE_MODELS: dict[str, list[str]] = {
     "Halla": ["BLM445", "BLM446"],
-    "ERC": ["BLM223", "BLM243"],
-    "AKC": ["BLM389", "BLM468", "BLM484"],
+    "ERC": ["BLM223"],
+    "AKC": ["BLM243"],
 }
 
 
@@ -87,7 +87,7 @@ def get_available_models(line: str) -> list[str]:
         return list(dict.fromkeys(preset_models + disk_models))
     if disk_models:
         return list(dict.fromkeys(disk_models + preset_models)) if preset_models else disk_models
-    return preset_models if preset_models else ["BLM223", "BLM243"]
+    return preset_models if preset_models else ["BLM223"]
 
 
 def get_model_assemblies(line: str, model: str) -> list[str]:
