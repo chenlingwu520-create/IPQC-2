@@ -36,22 +36,104 @@ IMAGES_BASE_DIR = os.path.join(APP_ROOT_DIR, "images")
 
 DEFAULT_ASSEMBLY_LABEL = "【預設 / 單一規格】"
 ASSEMBLY_DISPLAY_ORDER = ["轉部組合", "定部組合", "馬達組合"]
+IGNORED_SPEC_SHEETS = {"共用", "通用", "說明", "範本", "Sheet1"}
+
+
+def _read_spec_sheet_mapping(line: str) -> dict[str, list[str]]:
+    """
+    直接讀取 raw data/<產線>/規格表.xlsx 的工作表分頁名稱，解析出 {機種: [組合清單]}：
+    - 分頁名稱為「機種_組合」（例如 BLM389 484_轉部組合）-> 機種="BLM389 484", 組合="轉部組合"
+    - 分頁名稱為「機種」（不含底線，例如 BLM468）-> 機種="BLM468", 組合=DEFAULT_ASSEMBLY_LABEL
+    """
+    mapping: dict[str, list[str]] = {}
+    spec_path = os.path.join(DESKTOP_BASE_DIR, str(line).strip(), "規格表.xlsx")
+    if not os.path.isfile(spec_path):
+        return mapping
+
+    try:
+        wb = openpyxl.load_workbook(spec_path, read_only=True, data_only=True)
+        sheet_names = list(wb.sheetnames)
+        wb.close()
+    except Exception:
+        try:
+            sheet_names = pd.ExcelFile(spec_path).sheet_names
+        except Exception:
+            return mapping
+
+    for raw_name in sheet_names:
+        s_name = str(raw_name).strip()
+        if not s_name or s_name.startswith(".") or s_name.startswith("_") or s_name in IGNORED_SPEC_SHEETS:
+            continue
+
+        if "_" in s_name:
+            model_part, asm_part = s_name.split("_", 1)
+            model_clean = model_part.strip()
+            asm_clean = asm_part.strip() or DEFAULT_ASSEMBLY_LABEL
+        else:
+            model_clean = s_name
+            asm_clean = DEFAULT_ASSEMBLY_LABEL
+
+        if not model_clean:
+            continue
+        mapping.setdefault(model_clean, [])
+        if asm_clean not in mapping[model_clean]:
+            mapping[model_clean].append(asm_clean)
+
+    return mapping
+
+
+def get_line_models(line: str) -> list[str]:
+    """取得指定產線下的所有機種（優先讀取 規格表.xlsx 分頁，並合併已存在的機種資料夾）"""
+    line_clean = str(line).strip()
+    spec_map = _read_spec_sheet_mapping(line_clean)
+    models = list(spec_map.keys())
+
+    line_dir = os.path.join(DESKTOP_BASE_DIR, line_clean)
+    if os.path.isdir(line_dir):
+        folder_models = sorted([
+            d for d in os.listdir(line_dir)
+            if os.path.isdir(os.path.join(line_dir, d)) and not d.startswith(".")
+        ])
+        for fm in folder_models:
+            if fm not in models:
+                models.append(fm)
+
+    return models
 
 
 def get_model_assemblies(line: str, model: str) -> list[str]:
-    """列出機種資料夾下的組合子資料夾（排除 YYYY-MM 月份資料夾，依轉部組合、定部組合、馬達組合優先排序）；若無子資料夾則回傳預設單一規格"""
-    model_dir = os.path.join(DESKTOP_BASE_DIR, str(line).strip(), str(model).strip())
-    if not os.path.isdir(model_dir):
-        return [DEFAULT_ASSEMBLY_LABEL]
-    subs = [
-        d for d in os.listdir(model_dir)
-        if os.path.isdir(os.path.join(model_dir, d))
-        and not re.fullmatch(r"\d{4}-\d{2}", d)
-    ]
+    """
+    取得指定產線與機種下的所有組合：
+    1. 直接讀取該產線 規格表.xlsx 中對應此機種的分頁名稱（機種_組合 或 機種）
+    2. 合併硬碟中已存在的組合子資料夾（排除 YYYY-MM 月份資料夾）
+    3. 依 轉部組合、定部組合、馬達組合 優先排序
+    """
+    line_clean = str(line).strip()
+    model_clean = str(model).strip()
+
+    spec_map = _read_spec_sheet_mapping(line_clean)
+    subs = list(spec_map.get(model_clean, []))
+
+    model_dir = os.path.join(DESKTOP_BASE_DIR, line_clean, model_clean)
+    if os.path.isdir(model_dir):
+        folder_subs = [
+            d for d in os.listdir(model_dir)
+            if os.path.isdir(os.path.join(model_dir, d))
+            and not re.fullmatch(r"\d{4}-\d{2}", d)
+            and not d.startswith(".")
+        ]
+        for fs in folder_subs:
+            if fs not in subs:
+                subs.append(fs)
+
     if not subs:
         return [DEFAULT_ASSEMBLY_LABEL]
-    ordered = [a for a in ASSEMBLY_DISPLAY_ORDER if a in subs] + sorted([a for a in subs if a not in ASSEMBLY_DISPLAY_ORDER])
-    return ordered
+
+    named_subs = [a for a in subs if a != DEFAULT_ASSEMBLY_LABEL]
+    ordered = [a for a in ASSEMBLY_DISPLAY_ORDER if a in named_subs] + sorted([a for a in named_subs if a not in ASSEMBLY_DISPLAY_ORDER])
+    if DEFAULT_ASSEMBLY_LABEL in subs:
+        ordered.append(DEFAULT_ASSEMBLY_LABEL)
+    return ordered if ordered else [DEFAULT_ASSEMBLY_LABEL]
 
 
 def get_month_history_dir(base_dir: str, month_str: str) -> str:
@@ -405,11 +487,7 @@ def collect_ng_and_changes_by_date_range(start_dt: datetime.date, end_dt: dateti
     ])
 
     for line in lines:
-        line_path = os.path.join(DESKTOP_BASE_DIR, line)
-        models = sorted([
-            d for d in os.listdir(line_path)
-            if os.path.isdir(os.path.join(line_path, d)) and not d.startswith(".")
-        ])
+        models = get_line_models(line)
         for model in models:
             assemblies = get_model_assemblies(line, model)
             for asm in assemblies:
@@ -965,21 +1043,18 @@ if st.session_state.page == "login":
         existing_lines = []
     if not existing_lines:
         existing_lines = ["ERC", "AKC"]
-        
-    selected_line = st.selectbox("產線", existing_lines, key="login_line_select")
+
+    prev_line = st.session_state.meta.get("line", "")
+    line_default_idx = existing_lines.index(prev_line) if prev_line in existing_lines else 0
+    selected_line = st.selectbox("產線", existing_lines, index=line_default_idx, key="login_line_select")
     
-    line_path = os.path.join(desktop_base, selected_line)
-    if os.path.exists(line_path):
-        existing_models = sorted([
-            d for d in os.listdir(line_path)
-            if os.path.isdir(os.path.join(line_path, d)) and not d.startswith(".")
-        ])
-    else:
-        existing_models = []
+    existing_models = get_line_models(selected_line)
     if not existing_models:
         existing_models = ["BLM223", "BLM243"]
-        
-    selected_model = st.selectbox("機種", existing_models, key="login_model_select")
+
+    prev_model = st.session_state.meta.get("model", "")
+    model_default_idx = existing_models.index(prev_model) if prev_model in existing_models else 0
+    selected_model = st.selectbox("機種", existing_models, index=model_default_idx, key="login_model_select")
 
     available_assemblies = get_model_assemblies(selected_line, selected_model)
     prev_asm = st.session_state.meta.get("assembly", "")
@@ -1824,8 +1899,10 @@ elif st.session_state.page == "query_history":
         if st.button("↩️ 返回登入頁面"): st.session_state.page = "login"; st.rerun()
     else:
         q_line = st.selectbox("選擇產線", lines, key="q_line")
-        models = sorted([d for d in os.listdir(os.path.join(desktop_base, q_line)) if os.path.isdir(os.path.join(desktop_base, q_line, d))])
-        if models:
+        models = get_line_models(q_line)
+        if not models:
+            st.warning(f"⚠️ 產線【{q_line}】尚未在 `規格表.xlsx` 建立機種分頁，也沒有歷史資料。")
+        else:
             q_model = st.selectbox("選擇機種", models, key="q_model")
             q_assemblies = get_model_assemblies(q_line, q_model)
             q_assembly = st.selectbox("選擇組合", q_assemblies, key="q_assembly")
@@ -1860,7 +1937,9 @@ elif st.session_state.page == "query_history":
                         if fname.endswith(".xlsx") and fname != "規格表.xlsx" and not fname.startswith("~$"):
                             candidate_entries.append((fname, os.path.join(m_dir, fname), selected_month))
 
-            if candidate_entries:
+            if not candidate_entries:
+                st.info("ℹ️ 此產線 / 機種 / 組合目前尚未有已送出的歷史檢驗 Excel 紀錄。")
+            else:
                 item_groups = {}
                 for disp_label, fpath, m_lbl in candidate_entries:
                     fname_only = os.path.basename(fpath)
